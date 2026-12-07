@@ -1,0 +1,206 @@
+#!/bin/sh
+# lidawake: keep this Mac awake with the lid closed while Claude Code sessions run.
+#   lidawake start            awake while any session is working; sleep is allowed again after 10 quiet minutes
+#   lidawake start --keep     awake until every Claude session is closed (e.g. to keep prompting from a phone)
+#   lidawake start --always   awake until you run `lidawake stop`, Claude or not
+#   lidawake stop | status [--json]
+#   lidawake install | uninstall   (run these yourself in a terminal; they ask for your Mac password)
+# The only thing done as root is `pmset -a disablesleep 0|1`, through one sudoers rule.
+
+# LIDAWAKE_* variables exist for lidawake-test.sh, which swaps the system tools for fakes.
+PATH="${LIDAWAKE_PATH:+$LIDAWAKE_PATH:}/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"  # brew dirs last, for jq on macOS 14
+D="${LIDAWAKE_DIR:-$HOME/.lidawake}"; B="$D/busy"
+GRACE="${LIDAWAKE_GRACE:-600}"       # quiet seconds before the Mac may sleep again
+TICK="${LIDAWAKE_TICK:-15}"
+# shortcut: one tool call running longer than this with no other activity stops counting as work, raise it if builds run over an hour
+STALE=3600
+MAX_TEMP=45; COOL_TEMP=40; MIN_BATT=15  # battery °C that forces release / allows again; battery % floor when unplugged
+LABEL=com.lidawake.watch
+AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
+SETTINGS="$HOME/.claude/settings.json"
+SKILL="$HOME/.claude/skills/lidawake"
+SUDOERS="${LIDAWAKE_SUDOERS:-/etc/sudoers.d/lidawake}"
+
+log() { echo "$(date '+%F %T') $*" >> "$D/log"; }
+awake() { sudo -n /usr/bin/pmset -a disablesleep "$1" >/dev/null 2>&1; }  # 1 = stay awake, lid closed included
+boot() { sysctl -n kern.boottime | sed 's/.*sec = \([0-9]*\).*/\1/'; }
+temp_c() { ioreg -rn AppleSmartBattery | awk '/"Temperature" =/{print int($NF/100); exit}'; }
+batt() { pmset -g batt | awk '/Battery Power/{b=1} match($0,/[0-9]+%/){p=substr($0,RSTART,RLENGTH-1)} END{print b ? p+0 : 100}'; }
+lid_closed() { ioreg -r -k AppleClamshellState -d 4 | grep -q '"AppleClamshellState" = Yes'; }
+idle_s() { ioreg -c IOHIDSystem | awk '/HIDIdleTime/{print int($NF/1000000000); exit}'; }
+open_sessions() { pgrep -ax claude | wc -l | tr -d ' '; }
+held() { pmset -g | grep -q 'SleepDisabled.*1'; }
+
+# Sleep right away once we let go with the lid closed. Five minutes without input spares a docked Mac that is in use.
+nap() { lid_closed && [ "$(idle_s)" -ge 300 ] 2>/dev/null && { log "lid closed: sleeping now"; pmset sleepnow >/dev/null; }; }
+
+unsafe() {  # true (and sets $why) when holding the Mac awake would cook or drain it
+  t=$(temp_c); b=$(batt)
+  if [ "${t:-0}" -ge "$MAX_TEMP" ]; then hot=1; elif [ "${t:-0}" -lt "$COOL_TEMP" ]; then hot=0; fi
+  [ "${hot:-0}" = 1 ] && { why="battery at ${t}°C"; return 0; }
+  [ "${b:-100}" -le "$MIN_BATT" ] && { why="battery at ${b}% and unplugged"; return 0; }
+  return 1
+}
+
+busy() {  # count sessions whose hooks say "working": recent file, written since boot, session process alive
+  n=0; cut=$(( $(date +%s) - STALE )); bt=$(boot); [ "${bt:-0}" -gt "$cut" ] && cut=$bt
+  for f in "$B"/*; do
+    [ -f "$f" ] || continue
+    p=$(cat "$f")
+    if [ "$(stat -f %m "$f")" -ge "$cut" ] && { [ -z "$p" ] || kill -0 "$p" 2>/dev/null; }; then n=$((n + 1)); else rm -f "$f"; fi
+  done
+  echo "$n"
+}
+
+plist() {  # plist LABEL EXTRA_XML ARG...
+  l=$1; x=$2; shift 2
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key><string>%s</string>\n<key>ProgramArguments</key><array>' "$l"
+  printf '<string>%s</string>' "$@"
+  printf '</array>\n%s\n</dict></plist>\n' "$x"
+}
+
+set_hooks() {  # set_hooks add|remove: rewrite only our entries in Claude Code's settings
+  [ -s "$SETTINGS" ] || { [ "$1" = add ] || return 0; mkdir -p "${SETTINGS%/*}"; echo '{}' > "$SETTINGS"; }
+  jq --arg d "$D" --arg mode "$1" '
+    def ours: (.hooks // []) | any(.command? // "" | contains("lidawake\" hook"));
+    .hooks = ((.hooks // {}) | with_entries(.value |= map(select(ours | not))) | with_entries(select(.value | length > 0)))
+    | if $mode == "add" then
+        reduce (["UserPromptSubmit","busy"],["PreToolUse","busy"],["PostToolUse","busy"],["Stop","idle"],["SessionEnd","idle"]) as [$e,$a]
+          (.; .hooks[$e] += [{hooks: [{type: "command", command: ("\"" + $d + "/lidawake\" hook " + $a), timeout: 5}]}])
+      elif .hooks == {} then del(.hooks) else . end' "$SETTINGS" > "$SETTINGS.lidawake-new" \
+    && cp "$SETTINGS" "$SETTINGS.lidawake-backup" && cat "$SETTINGS.lidawake-new" > "$SETTINGS"
+  r=$?; rm -f "$SETTINGS.lidawake-new"; return $r
+}
+
+case "${1:-status}" in
+  hook)  # run by Claude Code on every prompt, tool call and stop, with the event JSON on stdin: be fast, never fail
+    sid=$(sed -n 's/.*"session_id" *: *"\([A-Za-z0-9_-]*\)".*/\1/p' | head -1)
+    sid=$(printf %s "${sid:-${CLAUDE_CODE_SESSION_ID:-unknown}}" | tr -cd 'A-Za-z0-9_-')
+    mkdir -p "$B"
+    case "$2" in busy) echo "$CLAUDE_PID" > "$B/$sid" ;; *) rm -f "$B/$sid" ;; esac
+    exit 0 ;;
+
+  watch)  # the launchd job: holds the Mac awake while the chosen mode has something active
+    mkdir -p "$B"
+    # Not armed, or armed before the last reboot: make sure sleep works and leave.
+    [ -f "$D/mode" ] && [ "$(stat -f %m "$D/mode")" -ge "$(boot)" ] || { rm -f "$D/mode"; awake 0; exit 0; }
+    trap 'awake 0; exit 0' TERM INT HUP
+    on=0; hot=0; last=$(date +%s)
+    while mode=$(cat "$D/mode" 2>/dev/null); do
+      now=$(date +%s)
+      case "$mode" in keep) n=$(open_sessions) ;; always) n=1 ;; *) n=$(busy) ;; esac
+      [ "$n" -gt 0 ] && last=$now  # time spent held off by a guard is not quiet time
+      if unsafe; then
+        [ "$on" = 1 ] && { awake 0; on=0; log "let go: $why"; nap; }
+      elif [ "$n" -gt 0 ]; then
+        # held is checked too: a quick stop-then-start releases the Mac behind this loop's back
+        { [ "$on" = 1 ] && held; } || { awake 1 && on=1 && log "holding awake ($mode, $n active)"; }
+      fi
+      [ $((now - last)) -ge "$GRACE" ] && break
+      sleep "$TICK"
+    done
+    rm -f "$D/mode"; awake 0; log "let go: nothing active"
+    [ "$on" = 1 ] && nap
+    exit 0 ;;
+
+  start)
+    [ -x "$D/lidawake" ] && [ -e "$SUDOERS" ] || { echo "not installed: run 'sh $0 install' in a terminal first"; exit 1; }
+    mkdir -p "$B"
+    case "$2" in --keep) echo keep ;; --always) echo always ;; *) echo auto ;; esac > "$D/mode"
+    launchctl kickstart "gui/$(id -u)/$LABEL" 2>/dev/null || launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 \
+      || { echo "not installed: the watcher is not loaded, run 'sh $0 install'"; exit 1; }
+    # launchd can delay a restart by up to 10 s, so wait for the hold before reporting
+    case "$2" in --keep) n=$(open_sessions) ;; --always) n=1 ;; *) n=$(busy) ;; esac
+    i=0; hot=0; until [ "$n" = 0 ] || [ "$i" -ge 12 ] || unsafe || held; do sleep 1; i=$((i + 1)); done
+    exec "$D/lidawake" status ;;
+
+  stop)
+    rm -f "$D/mode"; awake 0
+    echo "stopped: this Mac sleeps normally again" ;;
+
+  status)
+    if [ "$2" = --json ]; then  # for the menu bar app; temp and battery are null on Macs without a battery
+      hot=0; unsafe || why=; t=$(temp_c); p=$(pmset -g batt | grep -o '[0-9]*%' | head -1 | tr -d %)
+      tf() { "$@" && echo true || echo false; }
+      printf '{"mode":"%s","held":%s,"open":%s,"working":%s,"temp":%s,"battery":%s,"plugged":%s,"guard":"%s","installed":%s}\n' \
+        "$(cat "$D/mode" 2>/dev/null || echo off)" "$(tf held)" "$(open_sessions)" "$(busy)" "${t:-null}" "${p:-null}" \
+        "$(tf eval "pmset -g batt | grep -q 'AC Power'")" "$why" "$(tf eval '[ -x "$D/lidawake" ] && [ -e "$SUDOERS" ]')"
+      exit 0
+    fi
+    echo "mode:      $(cat "$D/mode" 2>/dev/null || echo off)"
+    echo "lid sleep: $(held && echo 'blocked (stays awake with the lid closed)' || echo normal)"
+    echo "sessions:  $(open_sessions) open, $(busy) working"
+    echo "battery:   $(temp_c)°C, $(pmset -g batt | grep -o '[0-9]*%' | head -1) $(pmset -g batt | grep -q 'AC Power' && echo plugged in || echo unplugged)"
+    hot=0; unsafe && echo "guard:     holding off ($why)"
+    tail -3 "$D/log" 2>/dev/null
+    exit 0 ;;
+
+  install)
+    [ "$(id -u)" != 0 ] || { echo "run this as yourself, without sudo: it asks for your password when needed"; exit 1; }
+    command -v jq >/dev/null || { echo "jq is needed to edit Claude's settings and was not found"; exit 1; }
+    t=$(mktemp -d) || exit 1
+    mkdir -p "$B" "${AGENT%/*}" "$SKILL"
+    [ "$0" -ef "$D/lidawake" ] || { cp "$0" "$D/lidawake.new" && chmod 755 "$D/lidawake.new" && mv -f "$D/lidawake.new" "$D/lidawake"; } || exit 1
+
+    # Root part: allow exactly the two pmset commands without a password, and reset the flag at every boot
+    # so a crash or power loss can never leave the Mac unable to sleep.
+    echo "$(id -un) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1" > "$t/sudoers"
+    visudo -cf "$t/sudoers" >/dev/null || { echo "the sudoers rule did not validate, nothing was changed"; exit 1; }
+    plist com.lidawake.reset '<key>RunAtLoad</key><true/>' /usr/bin/pmset -a disablesleep 0 > "$t/reset.plist"
+    echo "Installing the sudo rule and the boot-time reset (asks for your Mac password):"
+    sudo sh -c 'install -o root -g wheel -m 440 "$1/sudoers" /etc/sudoers.d/lidawake && install -o root -g wheel -m 644 "$1/reset.plist" /Library/LaunchDaemons/com.lidawake.reset.plist' sh "$t" \
+      || { echo "cancelled, nothing was installed as root"; exit 1; }
+    rm -rf "$t"
+
+    plist "$LABEL" '<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>' "$D/lidawake" watch > "$AGENT"
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null && sleep 1
+    launchctl bootstrap "gui/$(id -u)" "$AGENT" || { echo "could not load the watcher"; exit 1; }
+    set_hooks add || { echo "could not edit $SETTINGS (is it valid JSON?), hooks were not added"; exit 1; }
+
+    cat > "$SKILL/SKILL.md" <<'EOF'
+---
+name: lidawake
+description: Keep this Mac awake with the lid closed while Claude sessions run, or let it sleep again. Use when the user says to start lidawake or the keep-awake plugin, to keep the Mac or laptop awake or on, that they are closing the lid or leaving a long task running, to keep it on until all sessions are closed, or to stop it and let the Mac sleep. Also for "is it staying awake?".
+allowed-tools: Bash(~/.lidawake/lidawake *)
+---
+
+# Lidawake
+
+The user's own tool for keeping this MacBook running with the lid closed. Closing the lid normally puts the Mac to sleep and stops whatever the sessions are doing. Lidawake blocks that, then gives sleep back so the Mac does not sit hot in a bag. One watcher serves every Claude session on this Mac, so a command given in any one session covers all of them.
+
+Run the matching command with Bash and report what it printed in one or two lines.
+
+| The user wants | Run |
+|---|---|
+| Keep it awake while work is running ("start it", "I'm closing the lid") | `~/.lidawake/lidawake start` |
+| Keep it on until all sessions are closed, for example to keep prompting from a phone | `~/.lidawake/lidawake start --keep` |
+| Keep it on no matter what, until told to stop | `~/.lidawake/lidawake start --always` |
+| Stop, or let it sleep | `~/.lidawake/lidawake stop` |
+| Check whether it is holding | `~/.lidawake/lidawake status` |
+
+What each mode does, so you can describe it accurately:
+
+- `start` holds the Mac awake while any session is working and lets go after 10 quiet minutes. If the lid is closed at that point, the Mac goes to sleep.
+- `start --keep` holds it awake for as long as any Claude session is open, working or not, and lets go 10 minutes after the last one closes.
+- `start --always` holds it awake until `stop`, whether or not Claude is running.
+- All modes let go by themselves when the battery reaches 45°C, or drops to 15% with no charger. If `status` prints a "guard: holding off" line, pass on the reason and that plugging in or cooling down fixes it.
+
+When the user's words do not say which mode, use `start`.
+
+If a command prints "not installed", ask the user to run `sh ~/.lidawake/lidawake install` in a terminal themselves. It needs their Mac password, so it cannot be run for them.
+EOF
+    echo "Installed. In any Claude session say \"start lidawake\", or run: $D/lidawake start"
+    echo "Sessions that were already open pick up the hooks after a restart." ;;
+
+  uninstall)
+    echo "Removing the sudo rule and the boot-time reset (asks for your Mac password):"
+    sudo sh -c '/usr/bin/pmset -a disablesleep 0; rm -f /etc/sudoers.d/lidawake /Library/LaunchDaemons/com.lidawake.reset.plist' \
+      || { echo "cancelled, nothing was removed"; exit 1; }
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+    set_hooks remove || echo "could not edit $SETTINGS, remove the lidawake hooks by hand"
+    rm -rf "$AGENT" "$SKILL"
+    [ -f "$D/lidawake" ] && rm -rf "$D"
+    echo "uninstalled" ;;
+
+  *) sed -n '2,7s/^# \{0,1\}//p' "$0" ;;
+esac
